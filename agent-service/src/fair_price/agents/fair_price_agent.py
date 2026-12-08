@@ -7,6 +7,7 @@ grade, volume, and momentum adjustments, and proposes a grounded fair price rang
 from datetime import UTC, datetime
 from typing import Any
 
+from ..bands import spread_for
 from ..tools.historical_trend_tool import HistoricalTrendTool
 from ..tools.market_price_tool import MarketPriceLookupTool
 from .llm_reasoning import generate_reasoning
@@ -104,8 +105,8 @@ class FairPriceEstimationAgent:
         # 6. Calculate Anchored Fair Price Range
         target_center = farmgate_baseline * grade_mult * volume_adj * momentum_adj
 
-        # Range spread ±7% for low volatility, ±10% for medium, ±12% for high volatility
-        spread_pct = 0.12 if "High" in volatility else (0.07 if "Low" in volatility else 0.09)
+        # Range width depends on volatility; the exact level is looked up, never substring-matched.
+        spread_pct = spread_for(volatility)
         suggested_min = round(target_center * (1.0 - spread_pct), 2)
         suggested_max = round(target_center * (1.0 + spread_pct), 2)
 
@@ -119,7 +120,7 @@ class FairPriceEstimationAgent:
         base_conf = (0.75 if is_live else 0.55) + min(0.20, sample_count * 0.01)
         if volatility == "Low":
             confidence = round(min(0.97 if is_live else 0.85, base_conf + 0.06), 2)
-        elif "High" in volatility:
+        elif volatility == "High":
             confidence = round(max(0.72 if is_live else 0.50, base_conf - 0.05), 2)
         else:
             confidence = round(min(0.93 if is_live else 0.75, base_conf), 2)
@@ -156,6 +157,7 @@ class FairPriceEstimationAgent:
             "farmgateBaseline": farmgate_baseline,
             "historicalMa7d": trend_res["moving_average_7d_lkr"],
             "dataSource": data_source,
+            "volatility": volatility,
             "momentumPercent": momentum_pct,
             "trendDirection": trend_res["trend_direction"],
             "toolCallLog": tool_call_log,

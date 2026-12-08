@@ -189,7 +189,12 @@ class LangGraphCoordinator:
         quantity = float(ctx.get("quantity", 100.0))
 
         val_result = self.validator.validate(
-            suggested_min=min_p, suggested_max=max_p, historical_ma_7d=ma_7d, claimed_grade=grade, quantity=quantity
+            suggested_min=min_p,
+            suggested_max=max_p,
+            historical_ma_7d=ma_7d,
+            claimed_grade=grade,
+            quantity=quantity,
+            volatility=price_res.get("volatility"),
         )
 
         updated_plan = list(state.get("plan_steps", []))

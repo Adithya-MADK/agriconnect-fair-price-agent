@@ -6,13 +6,25 @@ and economic consistency before any proposal is handed off to an officer.
 
 from typing import Any
 
+from ..bands import spread_for
+
+# How far above its volatility band a range may be before it is flagged.
+SPREAD_TOLERANCE = 0.02
+# Widest max/min ratio allowed at any volatility (the widest normal band, ±12%, is 1.27x).
+MAX_SPREAD_RATIO = 1.30
+
 
 class PriceBoundsValidator:
     """Validates suggested price range against historical data and business rules."""
 
     @staticmethod
     def validate(
-        suggested_min: float, suggested_max: float, historical_ma_7d: float, claimed_grade: str, quantity: float
+        suggested_min: float,
+        suggested_max: float,
+        historical_ma_7d: float,
+        claimed_grade: str,
+        quantity: float,
+        volatility: str | None = None,
     ) -> dict[str, Any]:
         passed = True
         failed_checks: list[str] = []
@@ -28,11 +40,17 @@ class PriceBoundsValidator:
             passed = False
             failed_checks.append("Suggested maximum price cannot be lower than minimum price.")
 
-        # Check 3: Price spread rationality (max spread should not be broader than 80%)
-        if suggested_min > 0:
-            spread_ratio = suggested_max / suggested_min
-            if spread_ratio > 1.80:
-                flags.append(f"Price spread is wide ({spread_ratio:.2f}x). Officer review advised.")
+        # Check 3: the range must not be wider than its volatility level justifies.
+        # A flag (not a failure): the officer sees it and decides.
+        if 0 < suggested_min <= suggested_max:
+            half_spread = (suggested_max - suggested_min) / (suggested_max + suggested_min)
+            ratio = suggested_max / suggested_min
+            allowed = spread_for(volatility) + SPREAD_TOLERANCE if volatility else None
+            if ratio > MAX_SPREAD_RATIO or (allowed is not None and half_spread > allowed + 1e-6):
+                flags.append(
+                    f"Price spread is wide (±{half_spread:.1%}, {ratio:.2f}x) for "
+                    f"{volatility or 'unknown'} volatility. Officer review advised."
+                )
 
         # Check 4: Historical sanity bounds (reject severe outliers: < 40% or > 220% of 7d MA)
         if historical_ma_7d > 0:
@@ -66,7 +84,7 @@ class PriceBoundsValidator:
         checks_performed = [
             "Positive price bounds check",
             "Max >= Min range consistency",
-            "Rational spread ratio check (<1.8x)",
+            "Spread width check against volatility band (cap 1.30x)",
             "Historical 7-day MA sanity bound (0.4x - 2.2x)",
             "Quantity validation",
             "Grade classification check",

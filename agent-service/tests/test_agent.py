@@ -1,3 +1,5 @@
+import pytest
+
 from fair_price.agents.fair_price_agent import FairPriceEstimationAgent
 from fair_price.agents.llm_reasoning import _extract_text
 from fair_price.llm.provider import get_chat_model
@@ -56,3 +58,22 @@ def test_llm_failure_falls_back_to_template(monkeypatch):
 def test_extract_text_handles_block_content():
     assert _extract_text([{"type": "text", "text": "hi "}, "there"]) == "hi there"
     assert _extract_text(None) is None
+
+
+@pytest.mark.parametrize("volatility,half", [("Low", 0.07), ("Medium", 0.09), ("Medium-High", 0.10), ("High", 0.12)])
+def test_spread_follows_volatility_level(monkeypatch, volatility, half):
+    def trend(**kwargs):
+        return {
+            "volatility": volatility,
+            "momentum_7d_percent": 0.0,
+            "trend_direction": "Stable",
+            "moving_average_7d_lkr": 220.0,
+            "data_source": "category_heuristic",
+        }
+
+    agent = FairPriceEstimationAgent()
+    monkeypatch.setattr(agent.trend_tool, "run", trend)
+    result = agent.estimate_price(crop_id="x", region_id="y", quantity=100, claimed_grade="B")
+    centre = result["farmgateBaseline"]
+    assert result["suggestedPriceMax"] == round(centre * (1 + half), 2)
+    assert result["suggestedPriceMin"] == round(centre * (1 - half), 2)
