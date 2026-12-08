@@ -28,6 +28,7 @@ def create_checkpointer() -> BaseCheckpointSaver:
         url,
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         open=True,
+        check=ConnectionPool.check_connection,  # replace connections a database restart has killed
     )
     saver = PostgresSaver(pool)
     saver.setup()
