@@ -16,6 +16,7 @@ on failure so callers can fall back to the static heuristic benchmarks.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.dambulladec.com/api"
 PAGE_SIZE = 100  # the API rejects anything larger
 MAX_PAGES = 5
-REQUEST_TIMEOUT_SECONDS = 4.0
+REQUEST_TIMEOUT_SECONDS = 8.0
 SNAPSHOT_LOOKBACK_DAYS = 10  # how far back to search for the last published market day
 SNAPSHOT_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 FAILURE_CACHE_TTL_SECONDS = 60  # retry soon after an outage
@@ -64,6 +65,7 @@ class HistoryPoint:
 # ── Tiny in-process TTL caches (no external cache infra needed for this scale) ──
 _snapshot_cache: dict[str, object] = {"expires_at": 0.0, "entries": []}
 _history_cache: dict[int, dict[str, object]] = {}
+_snapshot_lock = threading.Lock()
 
 
 def _normalize(text: str | None) -> str:
@@ -98,6 +100,12 @@ def _fetch_by_date(day: date) -> list[dict] | None:
 
 
 def get_latest_snapshot() -> list[SnapshotEntry]:
+    """Thread-safe: concurrent requests on a cold cache share a single fetch."""
+    with _snapshot_lock:
+        return _load_snapshot()
+
+
+def _load_snapshot() -> list[SnapshotEntry]:
     """
     Returns the most recently published day's price list across all Dambulla DEC
     products, walking backward up to SNAPSHOT_LOOKBACK_DAYS if today isn't published
@@ -138,8 +146,10 @@ def get_latest_snapshot() -> list[SnapshotEntry]:
         if entries:
             break  # found the most recent published market day
 
-    _snapshot_cache["entries"] = entries
     ttl = SNAPSHOT_CACHE_TTL_SECONDS if entries else FAILURE_CACHE_TTL_SECONDS
+    # A failed refresh keeps the last good day rather than replacing it with nothing.
+    entries = entries or _snapshot_cache["entries"]
+    _snapshot_cache["entries"] = entries
     _snapshot_cache["expires_at"] = now + ttl
     return entries
 

@@ -29,3 +29,13 @@ def test_fetch_follows_pagination_within_the_api_limit(monkeypatch):
 def test_error_response_means_no_data(monkeypatch):
     fake_api(monkeypatch, lambda request: httpx.Response(400, json={"message": "nope"}))
     assert dambulla_source._fetch_by_date(date(2026, 1, 1)) is None
+
+
+def test_failed_refresh_keeps_the_last_good_snapshot(monkeypatch):
+    monkeypatch.undo()  # use the real snapshot function
+    good = [dambulla_source.SnapshotEntry(1, "Tomato", None, 1, 2, "2026-01-01")]
+    monkeypatch.setitem(dambulla_source._snapshot_cache, "entries", good)
+    monkeypatch.setitem(dambulla_source._snapshot_cache, "expires_at", 0.0)
+    monkeypatch.setattr(dambulla_source, "_fetch_by_date", lambda day: None)
+
+    assert dambulla_source.get_latest_snapshot() == good
