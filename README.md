@@ -125,9 +125,11 @@ No test calls the real market API or an LLM. GitHub Actions runs all three suite
 
 ## Context
 
-This was my individual component of **AgriConnect**, a 4-member SE3090 team project at SLIIT. The rest of the system (matching, logistics, quality grading, analytics and the mobile app) was built by my teammates and is not included here.
+The original pricing component was my individual part of **AgriConnect**, a 4-member SE3090 team project at SLIIT. The rest of the system (matching, logistics, quality grading, analytics and the mobile app) was built by my teammates and is not included here.
 
-This repository is a standalone version of my part. After the team project I made these changes:
+For this standalone version I used Claude Code as an AI pair-programmer for the refactor, bug fixes, human-in-the-loop workflow, tests and Docker setup. I directed the design decisions and reviewed the code.
+
+Changes from the original component:
 
 - Replaced the status-only checkpoint with a real `interrupt()` and resume flow, with approve and reject in the UI.
 - Fixed a spread bug where "Medium-High" volatility was treated as "High", and a validator flag that could never trigger.
