@@ -28,15 +28,15 @@ public static class DbSeeder
         }
 
         // Names must match the agent's curated crop mapping (tools/crop_mapping.py).
-        (string Name, string Category, string Region, string Photo)[] produce =
+        (string Name, string Category, string Region, string? Photo)[] produce =
         [
             ("Tomatoes", "Vegetables", "Dambulla", "1592924357228-91a4daadcfea"),
-            ("Carrots", "Vegetables", "Nuwara Eliya", "1598170845058-32b9d6a5c317"),
+            ("Carrots", "Vegetables", "Nuwara Eliya", null),
             ("Potatoes", "Vegetables", "Nuwara Eliya", "1518977676601-b53f82aba655"),
             ("Onions", "Vegetables", "Dambulla", "1618512496248-a07fe83aa8cb"),
-            ("Beans", "Vegetables", "Kandy", "1567375698348-5d9d5ae10c3a"),
-            ("Brinjal (Eggplant)", "Vegetables", "Dambulla", "1613881553903-4bedfcea4dd1"),
-            ("Coconut", "Fruits", "Kurunegala", "1544376798-89aa6b82c6cd"),
+            ("Beans", "Vegetables", "Kandy", null),
+            ("Brinjal (Eggplant)", "Vegetables", "Dambulla", null),
+            ("Coconut", "Fruits", "Kurunegala", null),
             ("Rice (Keeri Samba)", "Grains", "Anuradhapura", "1586201375761-83865001e31c")
         ];
 
@@ -51,7 +51,7 @@ public static class DbSeeder
             {
                 Id = Guid.NewGuid(), Name = p.Name, Category = p.Category, DefaultRegion = p.Region,
                 Unit = p.Name == "Coconut" ? "nut" : "kg", DisplayOrder = i,
-                ImageUrl = $"https://images.unsplash.com/photo-{p.Photo}?w=500&auto=format&fit=crop"
+                ImageUrl = p.Photo is null ? null : $"https://images.unsplash.com/photo-{p.Photo}?w=500&auto=format&fit=crop"
             });
         }
 
