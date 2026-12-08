@@ -21,3 +21,9 @@ def test_internal_secret_is_enforced_when_set(monkeypatch):
     assert client.get("/market/estimate", params=params).status_code == 401
     ok = client.get("/market/estimate", params=params, headers={"X-Internal-Api-Secret": "s3cret"})
     assert ok.status_code == 200
+
+
+def test_today_prices_has_no_invented_changes_when_offline():
+    body = client.get("/market/today-prices").json()
+    assert body["totalCrops"] == 20 and body["liveItems"] == 0
+    assert all(item["change24h"] is None and item["trend"] == "unknown" for item in body["items"])

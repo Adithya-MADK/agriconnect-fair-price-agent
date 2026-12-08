@@ -12,6 +12,10 @@ from ..tools.historical_trend_tool import HistoricalTrendTool
 from ..tools.market_price_tool import MarketPriceLookupTool
 from .llm_reasoning import generate_reasoning
 
+FUZZY_MATCH_PENALTY = 0.10
+NO_HISTORY_PENALTY = 0.05
+PLACEHOLDER_CONFIDENCE = 0.40
+
 
 class FairPriceEstimationAgent:
     """
@@ -114,7 +118,7 @@ class FairPriceEstimationAgent:
         # whether the estimate is grounded in live Dambulla DEC data or a
         # static offline heuristic (live data earns higher confidence).
         sample_count = market_res["sample_records_analyzed"]
-        data_source = trend_res.get("data_source") or market_res.get("data_source", "category_heuristic")
+        data_source = market_res["data_source"]
         is_live = data_source == "dambulla_dec_live"
 
         base_conf = (0.75 if is_live else 0.55) + min(0.20, sample_count * 0.01)
@@ -124,6 +128,15 @@ class FairPriceEstimationAgent:
             confidence = round(max(0.72 if is_live else 0.50, base_conf - 0.05), 2)
         else:
             confidence = round(min(0.93 if is_live else 0.75, base_conf), 2)
+
+        # Penalise weaker evidence: a guessed product, no history, or no benchmark at all.
+        if market_res["match_method"] == "fuzzy_fallback":
+            confidence -= FUZZY_MATCH_PENALTY
+        if is_live and trend_res["change_24h_percent"] is None:
+            confidence -= NO_HISTORY_PENALTY
+        if market_res["benchmark_basis"] == "generic_placeholder":
+            confidence = min(confidence, PLACEHOLDER_CONFIDENCE)
+        confidence = round(confidence, 2)
 
         # 7. Construct Reasoning Summary (LLM-phrased when configured, otherwise
         # a deterministic template — see llm_reasoning.py). The numbers above are
@@ -141,6 +154,7 @@ class FairPriceEstimationAgent:
                 "momentum_pct": momentum_pct,
                 "trend_direction": trend_res["trend_direction"],
                 "data_source": data_source,
+                "benchmark_basis": market_res["benchmark_basis"],
                 "suggested_min": suggested_min,
                 "suggested_max": suggested_max,
                 "confidence_pct": int(confidence * 100),
@@ -157,6 +171,10 @@ class FairPriceEstimationAgent:
             "farmgateBaseline": farmgate_baseline,
             "historicalMa7d": trend_res["moving_average_7d_lkr"],
             "dataSource": data_source,
+            "benchmarkBasis": market_res["benchmark_basis"],
+            "matchedProduct": market_res["matched_product"],
+            "matchMethod": market_res["match_method"],
+            "change24hPercent": trend_res["change_24h_percent"],
             "volatility": volatility,
             "momentumPercent": momentum_pct,
             "trendDirection": trend_res["trend_direction"],

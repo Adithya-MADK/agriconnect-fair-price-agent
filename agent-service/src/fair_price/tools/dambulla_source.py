@@ -17,19 +17,24 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, timedelta
 
 import httpx
+
+from .crop_mapping import CROP_TO_PRODUCT
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.dambulladec.com/api"
 PAGE_SIZE = 100  # the API rejects anything larger
 MAX_PAGES = 5
+HISTORY_WORKERS = 8
 REQUEST_TIMEOUT_SECONDS = 4.0
 SNAPSHOT_LOOKBACK_DAYS = 10  # how far back to search for the last published market day
 SNAPSHOT_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
+FAILURE_CACHE_TTL_SECONDS = 60  # retry soon after an outage
 HISTORY_CACHE_TTL_SECONDS = 6 * 60 * 60
 
 _HEADERS = {"User-Agent": "fair-price-agent/1.0 (market data client)"}
@@ -43,6 +48,12 @@ class SnapshotEntry:
     min_price: float
     max_price: float
     as_of_date: str
+
+
+@dataclass
+class ProductMatch:
+    entry: SnapshotEntry
+    method: str  # "curated" or "fuzzy_fallback"
 
 
 @dataclass
@@ -105,6 +116,8 @@ def get_latest_snapshot() -> list[SnapshotEntry]:
     for offset in range(SNAPSHOT_LOOKBACK_DAYS):
         day = today - timedelta(days=offset)
         records = _fetch_by_date(day)
+        if records is None:
+            break  # source is down: do not spend a timeout on every earlier day
         if not records:
             continue
         for rec in records:
@@ -128,7 +141,8 @@ def get_latest_snapshot() -> list[SnapshotEntry]:
             break  # found the most recent published market day
 
     _snapshot_cache["entries"] = entries
-    _snapshot_cache["expires_at"] = now + SNAPSHOT_CACHE_TTL_SECONDS
+    ttl = SNAPSHOT_CACHE_TTL_SECONDS if entries else FAILURE_CACHE_TTL_SECONDS
+    _snapshot_cache["expires_at"] = now + ttl
     return entries
 
 
@@ -147,45 +161,44 @@ def _tokens(text: str) -> list[str]:
     return [t for t in text.replace("-", " ").split(" ") if t]
 
 
-def find_product(crop_name: str) -> SnapshotEntry | None:
+def find_product(crop_name: str) -> ProductMatch | None:
     """
-    Fuzzy-matches a crop name against the latest live snapshot's product names.
-    Dambulla DEC's product names are inconsistent about singular/plural and
-    include region qualifiers ("Nuwaraeliya Carrot", "Big Onion Lanka"), so this
-    compares individual (de-pluralized) tokens rather than the whole string.
-    """
-    snapshot = get_latest_snapshot()
-    if not snapshot:
-        return None
+    Resolves a crop to a product in the latest snapshot.
 
+    Crops in CROP_TO_PRODUCT use exactly that product, or nothing. Only unknown
+    crops fall back to name similarity, which is logged and reported to the caller.
+    """
     c_key = _normalize(crop_name)
-    if not c_key:
+    snapshot = get_latest_snapshot()
+    if not c_key or not snapshot:
         return None
 
-    if c_key == "":
-        return None
+    if c_key in CROP_TO_PRODUCT:
+        wanted = CROP_TO_PRODUCT[c_key]
+        if wanted is None:
+            return None
+        entry = next((e for e in snapshot if _normalize(e.name) == _normalize(wanted)), None)
+        return ProductMatch(entry, "curated") if entry else None
 
-    # 1. Exact-ish whole-string match first (cheap win for e.g. "Tomato" == "Tomato").
+    entry = _fuzzy_match(c_key, snapshot)
+    if entry is None:
+        return None
+    logger.warning("Fuzzy-matched unmapped crop %r to Dambulla product %r", crop_name, entry.name)
+    return ProductMatch(entry, "fuzzy_fallback")
+
+
+def _fuzzy_match(c_key: str, snapshot: list[SnapshotEntry]) -> SnapshotEntry | None:
+    """Whole-string containment first, then any shared de-pluralised word."""
     for entry in snapshot:
         e_key = _normalize(entry.name)
-        if e_key and (e_key == c_key or e_key in c_key or c_key in e_key):
+        if e_key and (e_key in c_key or c_key in e_key):
             return entry
 
-    # 2. Token-level match, ignoring plurals: any singularized word in the crop
-    # name matching any singularized word in the product name (e.g. "carrots"
-    # -> "carrot" matches "Nuwaraeliya Carrot" -> "carrot").
     c_tokens = {_singularize(t) for t in _tokens(c_key)}
-    best: SnapshotEntry | None = None
     for entry in snapshot:
-        e_key = _normalize(entry.name)
-        if not e_key:
-            continue
-        e_tokens = {_singularize(t) for t in _tokens(e_key)}
-        if c_tokens & e_tokens:
-            best = entry
-            break
-
-    return best
+        if c_tokens & {_singularize(t) for t in _tokens(_normalize(entry.name))}:
+            return entry
+    return None
 
 
 def get_price_history(product_id: int, days: int = 30) -> list[HistoryPoint] | None:
@@ -227,3 +240,11 @@ def get_price_history(product_id: int, days: int = 30) -> list[HistoryPoint] | N
 
     _history_cache[product_id] = {"points": recent, "expires_at": now + HISTORY_CACHE_TTL_SECONDS}
     return recent
+
+
+def prefetch_histories(crop_names: list[str], days: int = 30) -> None:
+    """Warms the history cache in parallel, so a many-crop page is not fetched one by one."""
+    ids = {match.entry.product_id for name in crop_names if (match := find_product(name))}
+    if ids:
+        with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
+            list(pool.map(lambda product_id: get_price_history(product_id, days), ids))

@@ -28,7 +28,7 @@ def test_tomato_worked_example(live_tomato):
 
 def test_offline_estimate_is_labelled_and_less_confident():
     result = estimate()
-    assert result["dataSource"] == "category_heuristic"
+    assert result["dataSource"] == "offline_estimate"
     assert result["confidence"] < 0.75
 
 
@@ -67,8 +67,9 @@ def test_spread_follows_volatility_level(monkeypatch, volatility, half):
             "volatility": volatility,
             "momentum_7d_percent": 0.0,
             "trend_direction": "Stable",
+            "change_24h_percent": 0.0,
             "moving_average_7d_lkr": 220.0,
-            "data_source": "category_heuristic",
+            "data_source": "offline_estimate",
         }
 
     agent = FairPriceEstimationAgent()

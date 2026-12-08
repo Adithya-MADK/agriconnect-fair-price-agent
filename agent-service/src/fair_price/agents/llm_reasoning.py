@@ -43,13 +43,27 @@ Confidence: {confidence_pct}%
 """
 
 
+def _market_label(ctx: dict[str, Any]) -> str:
+    if ctx["data_source"] == "dambulla_dec_live":
+        return "Dambulla Dedicated Economic Centre live wholesale price"
+    if ctx["benchmark_basis"] == "generic_placeholder":
+        return "placeholder figure (no market data for this crop)"
+    return "static offline benchmark"
+
+
+def _momentum_label(ctx: dict[str, Any]) -> str:
+    if ctx["trend_direction"] == "Unknown":
+        return "no price history, so no momentum adjustment"
+    return f"{ctx['trend_direction'].lower()} 7d momentum ({ctx['momentum_pct']:+.1f}%)"
+
+
 def _deterministic_template(ctx: dict[str, Any]) -> str:
     return (
-        f"Fair price anchored on {ctx['market']} wholesale benchmark "
+        f"Fair price anchored on the {_market_label(ctx)} "
         f"(LKR {ctx['wholesale']:.2f}/kg) with farmgate baseline LKR {ctx['farmgate']:.2f}/kg. "
-        f"Adjustments: {ctx['grade_desc']}, {ctx['vol_desc']}, and {ctx['trend_direction'].lower()} 7d momentum "
-        f"({ctx['momentum_pct']:+.1f}%). Recommended fair trading range: LKR {ctx['suggested_min']:.2f} - "
-        f"LKR {ctx['suggested_max']:.2f}/kg with {ctx['confidence_pct']}% market confidence "
+        f"Adjustments: {ctx['grade_desc']}, {ctx['vol_desc']}, and {_momentum_label(ctx)}. "
+        f"Recommended fair trading range: LKR {ctx['suggested_min']:.2f} - "
+        f"LKR {ctx['suggested_max']:.2f}/kg with {ctx['confidence_pct']}% confidence "
         f"[deterministic estimate, {ctx['data_source']} data]."
     )
 
@@ -59,7 +73,7 @@ def _try_llm(ctx: dict[str, Any]) -> str | None:
         model = get_chat_model()
         if model is None:
             return None
-        response = model.invoke(_PROMPT_TEMPLATE.format(**ctx))
+        response = model.invoke(_PROMPT_TEMPLATE.format(**{**ctx, "market": _market_label(ctx)}))
         return _extract_text(getattr(response, "content", None))
     except Exception:
         # Any LLM/provider failure (bad key, network, quota, import) — never block pricing.

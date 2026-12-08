@@ -12,7 +12,7 @@ def test_market_lookup_uses_live_midpoint(live_tomato):
 def test_market_lookup_offline_uses_static_matrix():
     res = MarketPriceLookupTool.run("Rice", "Anuradhapura")
     assert res["wholesale_benchmark_lkr"] == 210.0
-    assert res["data_source"] == "static_benchmark_matrix"
+    assert res["data_source"] == "offline_estimate"
 
 
 def test_recent_sales_are_blended_65_35():

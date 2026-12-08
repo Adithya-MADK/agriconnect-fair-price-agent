@@ -2,7 +2,7 @@
 Historical Trend Tool (Read-only, scoped to Crop & Region).
 Primary source: real historical daily price points from Dambulla DEC
 (see dambulla_source.py), from which genuine 7/14/30-day moving averages and
-momentum are computed. Falls back to a category-based heuristic only when no
+momentum are computed. Reports an "unknown" trend when no
 live product/history exists for the crop (e.g. rice, tea, cinnamon — staples
 not traded at Dambulla DEC — or the live API is unreachable).
 """
@@ -29,40 +29,41 @@ def _shift_iso_date(iso_date: str, days: int) -> str:
     return (date(y, m, d) + timedelta(days=days)).isoformat()
 
 
-def _heuristic_trend(crop_name: str, current_benchmark_lkr: float) -> dict[str, Any]:
-    """Category-based fallback used only when no real history is available."""
-    crop_lower = crop_name.lower().strip()
+def _trend_direction(momentum_pct: float) -> str:
+    return "Rising" if momentum_pct > 1.5 else ("Falling" if momentum_pct < -1.5 else "Stable")
 
+
+def _change_since_previous_day(points: list[dambulla_source.HistoryPoint]) -> float | None:
+    """Percent change between the last two published market days."""
+    if len(points) < 2:
+        return None
+    previous = (points[-2].min_price + points[-2].max_price) / 2
+    latest = (points[-1].min_price + points[-1].max_price) / 2
+    return round((latest - previous) / previous * 100, 2) if previous else None
+
+
+def _offline_trend(crop_name: str, current_benchmark_lkr: float) -> dict[str, Any]:
+    """
+    Used when there is no price history. It reports no movement because none was
+    observed. Volatility is an assumption by crop category, used only to pick a range width.
+    """
+    crop_lower = crop_name.lower().strip()
     if any(k in crop_lower for k in ["tomato", "chili", "carrot", "leek", "cabbage"]):
-        momentum_pct = 3.8
         volatility = "Medium-High"
-        ma_7d = round(current_benchmark_lkr * 0.97, 2)
-        ma_14d = round(current_benchmark_lkr * 0.94, 2)
-        ma_30d = round(current_benchmark_lkr * 0.91, 2)
-        seasonal_factor = 1.05
     elif any(k in crop_lower for k in ["rice", "tea", "coconut"]):
-        momentum_pct = 0.5
         volatility = "Low"
-        ma_7d = round(current_benchmark_lkr * 0.99, 2)
-        ma_14d = round(current_benchmark_lkr * 0.995, 2)
-        ma_30d = round(current_benchmark_lkr * 0.98, 2)
-        seasonal_factor = 1.01
     else:
-        momentum_pct = 1.8
         volatility = "Medium"
-        ma_7d = round(current_benchmark_lkr * 0.98, 2)
-        ma_14d = round(current_benchmark_lkr * 0.96, 2)
-        ma_30d = round(current_benchmark_lkr * 0.94, 2)
-        seasonal_factor = 1.02
 
     return {
-        "moving_average_7d_lkr": ma_7d,
-        "moving_average_14d_lkr": ma_14d,
-        "moving_average_30d_lkr": ma_30d,
-        "momentum_7d_percent": momentum_pct,
+        "moving_average_7d_lkr": current_benchmark_lkr,
+        "moving_average_14d_lkr": current_benchmark_lkr,
+        "moving_average_30d_lkr": current_benchmark_lkr,
+        "momentum_7d_percent": 0.0,
+        "change_24h_percent": None,
+        "trend_direction": "Unknown",
         "volatility": volatility,
-        "seasonal_factor": seasonal_factor,
-        "data_source": "category_heuristic",
+        "data_source": "offline_estimate",
     }
 
 
@@ -80,10 +81,10 @@ class HistoricalTrendTool:
         Calculates moving averages and volatility for fair price anchoring, from
         real Dambulla DEC history when available, otherwise a labeled heuristic.
         """
-        live_entry = dambulla_source.find_product(crop_name)
-        history = dambulla_source.get_price_history(live_entry.product_id, days=30) if live_entry else None
+        match = dambulla_source.find_product(crop_name)
+        history = dambulla_source.get_price_history(match.entry.product_id, days=30) if match else None
 
-        if live_entry is not None and history:
+        if history:
             latest_date = history[-1].date
             latest_mid = (history[-1].min_price + history[-1].max_price) / 2
 
@@ -107,8 +108,6 @@ class HistoricalTrendTool:
             else:
                 volatility = "Medium"
 
-            trend_direction = "Rising" if momentum_pct > 1.5 else ("Falling" if momentum_pct < -1.5 else "Stable")
-
             return {
                 "crop": crop_name,
                 "region": region_name,
@@ -116,26 +115,18 @@ class HistoricalTrendTool:
                 "moving_average_14d_lkr": ma_14d,
                 "moving_average_30d_lkr": ma_30d,
                 "momentum_7d_percent": momentum_pct,
-                "trend_direction": trend_direction,
+                "trend_direction": _trend_direction(momentum_pct),
+                "change_24h_percent": _change_since_previous_day(history),
                 "volatility": volatility,
-                "seasonal_factor": 1.0,
                 "data_source": "dambulla_dec_live",
                 "data_points_used": len(history),
                 "as_of_date": latest_date,
                 "analysis_timestamp": datetime.now(UTC).isoformat(),
             }
 
-        # No live history for this crop (e.g. rice/tea/cinnamon) or API unreachable
-        fallback = _heuristic_trend(crop_name, current_benchmark_lkr)
-        trend_direction = (
-            "Rising"
-            if fallback["momentum_7d_percent"] > 1.5
-            else ("Falling" if fallback["momentum_7d_percent"] < -1.5 else "Stable")
-        )
         return {
             "crop": crop_name,
             "region": region_name,
-            **fallback,
-            "trend_direction": trend_direction,
+            **_offline_trend(crop_name, current_benchmark_lkr),
             "analysis_timestamp": datetime.now(UTC).isoformat(),
         }
