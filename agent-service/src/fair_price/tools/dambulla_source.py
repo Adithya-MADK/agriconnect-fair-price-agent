@@ -15,13 +15,18 @@ on failure so callers can fall back to the static heuristic benchmarks.
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 BASE_URL = "https://api.dambulladec.com/api"
+PAGE_SIZE = 100  # the API rejects anything larger
+MAX_PAGES = 5
 REQUEST_TIMEOUT_SECONDS = 4.0
 SNAPSHOT_LOOKBACK_DAYS = 10  # how far back to search for the last published market day
 SNAPSHOT_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
@@ -59,15 +64,28 @@ def _normalize(text: str | None) -> str:
 
 
 def _fetch_by_date(day: date) -> list[dict] | None:
+    """All of one day's records, following the API's pagination (max 100 per page)."""
+    records: list[dict] = []
     try:
         with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, headers=_HEADERS) as client:
-            resp = client.get(f"{BASE_URL}/prices/by-date/{day.isoformat()}", params={"limit": 200})
-            if resp.status_code != 200:
-                return None
-            data = resp.json().get("data", [])
-            return data if isinstance(data, list) else None
-    except (httpx.HTTPError, ValueError):
+            for page in range(1, MAX_PAGES + 1):
+                resp = client.get(
+                    f"{BASE_URL}/prices/by-date/{day.isoformat()}", params={"limit": PAGE_SIZE, "page": page}
+                )
+                if resp.status_code != 200:
+                    logger.warning("Dambulla DEC returned HTTP %s for %s", resp.status_code, day)
+                    return None
+                body = resp.json()
+                data = body.get("data", [])
+                if not isinstance(data, list):
+                    return None
+                records.extend(data)
+                if not (body.get("pagination") or {}).get("hasNextPage"):
+                    break
+    except (httpx.HTTPError, ValueError) as err:
+        logger.warning("Dambulla DEC unreachable: %s", err)
         return None
+    return records
 
 
 def get_latest_snapshot() -> list[SnapshotEntry]:
