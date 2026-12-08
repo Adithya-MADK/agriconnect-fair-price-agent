@@ -1,301 +1,233 @@
 """
-Coordinator / Planner Agent Orchestration using LangGraph.
-A single LangGraph StateGraph acts as the planner/coordinator:
-it receives the triggering domain objective (e.g. 'new listing submitted'),
-builds a structured multi-step plan, routes execution to specialised agents,
-validates price bounds deterministically, and pauses at the human-approval checkpoint.
+LangGraph coordinator for one price proposal.
+
+    planner -> fair_price_agent -> deterministic_validator
+        validation failed      -> rejected_by_guardrail -> END
+        flags / low confidence -> anomaly_investigation -> human_approval
+        otherwise              ->                          human_approval -> finalize -> END
+
+human_approval calls interrupt(): the run stops there, its state is saved by the
+checkpointer under the thread id, and it continues only when an officer resumes it.
 """
 
+import threading
 from datetime import UTC, datetime
 from typing import Any, TypedDict
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
+from langgraph.types import Command, interrupt
 
 from ..agents.fair_price_agent import FairPriceEstimationAgent
 from ..validation.price_bounds_validator import PriceBoundsValidator
 
+PENDING = "PendingOfficerApproval"
+APPROVED = "Approved"
+REJECTED = "Rejected"
+REJECTED_BY_VALIDATION = "RejectedByValidation"
+LOW_CONFIDENCE = 0.65
 
-# Define State Schema for Coordinator StateGraph
+
+class WorkflowNotFoundError(Exception):
+    pass
+
+
+class WorkflowConflictError(Exception):
+    """The workflow exists but is not in a state that allows this action."""
+
+
 class CoordinatorState(TypedDict, total=False):
-    # Trigger & Context
-    trigger_type: str
-    trigger_entity_id: str | None
     objective_text: str
+    trigger_entity_id: str | None
     listing_context: dict[str, Any]
-
-    # Structured Multi-Step Plan
     plan_steps: list[dict[str, Any]]
-    current_step: int
-
-    # Execution & Audit Logs
     tool_call_log: list[dict[str, Any]]
-    fair_price_result: dict[str, Any] | None
-    validation_result: dict[str, Any] | None
+    fair_price_result: dict[str, Any]
+    validation_result: dict[str, Any]
     anomaly_investigation: dict[str, Any] | None
+    decision: dict[str, Any]
+    approval_status: str
+    updated_at: str
 
-    # Human-in-the-Loop Checkpoint State
-    approval_status: str  # "PendingOfficerApproval", "Approved", "Rejected"
-    approved_by: str | None
-    final_outcome: dict[str, Any] | None
-    execution_timestamp: str
+
+def _with_step_status(state: CoordinatorState, steps: list[int], status: str) -> list[dict[str, Any]]:
+    """A copy of the plan with the given steps (1-based) marked. State is never mutated in place."""
+    return [{**s, "status": status} if s["step"] in steps else dict(s) for s in state.get("plan_steps", [])]
 
 
 class LangGraphCoordinator:
-    """
-    LangGraph-based Coordinator & Planner.
-    Satisfies 'planning and delegation' requirements via a compiled StateGraph.
-    """
-
-    def __init__(self):
+    def __init__(self, checkpointer: BaseCheckpointSaver | None = None):
         self.fair_price_agent = FairPriceEstimationAgent()
         self.validator = PriceBoundsValidator()
-        self.graph = self._build_graph()
+        self.graph = self._build_graph(checkpointer or MemorySaver())
+        self._lock = threading.Lock()  # one decision at a time, so a proposal is decided once
 
-    def _build_graph(self):
+    def _build_graph(self, checkpointer: BaseCheckpointSaver):
         workflow = StateGraph(CoordinatorState)
-
-        # 1. Add nodes
         workflow.add_node("planner", self._planner_node)
         workflow.add_node("fair_price_agent", self._fair_price_node)
         workflow.add_node("deterministic_validator", self._validation_node)
         workflow.add_node("anomaly_investigation", self._anomaly_investigation_node)
-        workflow.add_node("human_approval_checkpoint", self._checkpoint_node)
+        workflow.add_node("human_approval", self._human_approval_node)
+        workflow.add_node("finalize", self._finalize_node)
+        workflow.add_node("rejected_by_guardrail", self._guardrail_rejection_node)
 
-        # 2. Add edges
         workflow.set_entry_point("planner")
         workflow.add_edge("planner", "fair_price_agent")
         workflow.add_edge("fair_price_agent", "deterministic_validator")
-
-        # Conditional routing: a wide price spread, low confidence, or a failed
-        # validation gets extra scrutiny before the human checkpoint, rather than
-        # every proposal following one fixed path regardless of its risk profile.
-        # Both branches still terminate at the mandatory human-approval checkpoint —
-        # this never auto-approves a price without officer sign-off.
         workflow.add_conditional_edges(
             "deterministic_validator",
             self._route_after_validation,
-            {
-                "escalate": "anomaly_investigation",
-                "standard": "human_approval_checkpoint",
-            },
+            {"failed": "rejected_by_guardrail", "escalate": "anomaly_investigation", "standard": "human_approval"},
         )
-        workflow.add_edge("anomaly_investigation", "human_approval_checkpoint")
-        workflow.add_edge("human_approval_checkpoint", END)
+        workflow.add_edge("anomaly_investigation", "human_approval")
+        workflow.add_edge("human_approval", "finalize")
+        workflow.add_edge("finalize", END)
+        workflow.add_edge("rejected_by_guardrail", END)
+        return workflow.compile(checkpointer=checkpointer)
 
-        return workflow.compile()
+    # ── Routing ──────────────────────────────────────────────────────────
 
     @staticmethod
     def _route_after_validation(state: CoordinatorState) -> str:
-        """Conditional edge: decide whether this proposal needs escalated review."""
-        val_result = state.get("validation_result") or {}
-        price_res = state.get("fair_price_result") or {}
-
-        if not val_result.get("passed", False):
-            return "escalate"
-        if val_result.get("flags"):
-            return "escalate"
-        if (price_res.get("confidence") or 1.0) < 0.65:
+        validation = state["validation_result"]
+        if not validation["passed"]:
+            return "failed"
+        if validation["flags"] or state["fair_price_result"]["confidence"] < LOW_CONFIDENCE:
             return "escalate"
         return "standard"
 
-    def _planner_node(self, state: CoordinatorState) -> dict[str, Any]:
-        """
-        Planner Node: Analyzes the domain objective, evaluates available context,
-        and constructs a structured multi-step execution plan.
-        """
-        plan = [
-            {
-                "step": 1,
-                "name": "Market Intelligence & Historical Lookup",
-                "agent": "FairPriceEstimationAgent",
-                "tools": ["MarketPriceLookupTool", "HistoricalTrendTool"],
-                "status": "planned",
-            },
-            {
-                "step": 2,
-                "name": "Fair Price Range Estimation",
-                "agent": "FairPriceEstimationAgent",
-                "details": "Compute grounded price range with grade, volume, and momentum weighting",
-                "status": "planned",
-            },
-            {
-                "step": 3,
-                "name": "Deterministic Bounds & Outlier Validation",
-                "agent": "DeterministicValidator",
-                "details": "Verify price range sanity against 7-day historical bounds and business rules",
-                "status": "planned",
-            },
-            {
-                "step": 4,
-                "name": "Human-in-the-Loop Officer Review Routing",
-                "checkpoint": "Pause for Agricultural Officer approval",
-                "status": "planned",
-            },
-        ]
+    # ── Nodes ────────────────────────────────────────────────────────────
 
-        return {"plan_steps": plan, "current_step": 1, "tool_call_log": state.get("tool_call_log", [])}
+    def _planner_node(self, state: CoordinatorState) -> dict[str, Any]:
+        names = [
+            "Market lookup and price history",
+            "Fair price range estimation",
+            "Deterministic bounds validation",
+            "Officer approval",
+        ]
+        return {"plan_steps": [{"step": i, "name": n, "status": "planned"} for i, n in enumerate(names, 1)]}
 
     def _fair_price_node(self, state: CoordinatorState) -> dict[str, Any]:
-        """
-        Fair-Price Agent Node: Invokes the FairPriceEstimationAgent with
-        crop, region, quantity, claimedGrade, and recent sales data.
-        """
-        ctx = state.get("listing_context", {})
-        crop_id = str(ctx.get("cropId", "default-crop"))
-        crop_name = ctx.get("cropName")
-        region_id = str(ctx.get("regionId", "default-region"))
-        region_name = ctx.get("regionName")
-        quantity = float(ctx.get("quantity", 100.0))
-        grade = str(ctx.get("claimedGrade", "A"))
-        recent_sales = ctx.get("recentSaleData", [])
-
-        # Execute agent
+        ctx = state["listing_context"]
         result = self.fair_price_agent.estimate_price(
-            crop_id=crop_id,
-            region_id=region_id,
-            quantity=quantity,
-            claimed_grade=grade,
-            recent_sale_data=recent_sales,
-            crop_name=crop_name,
-            region_name=region_name,
+            crop_id=str(ctx.get("cropId") or ctx["cropName"]),
+            region_id=str(ctx.get("regionId") or ctx["regionName"]),
+            quantity=float(ctx["quantity"]),
+            claimed_grade=str(ctx.get("claimedGrade", "B")),
+            recent_sale_data=ctx.get("recentSaleData") or [],
+            crop_name=ctx.get("cropName"),
+            region_name=ctx.get("regionName"),
         )
-
-        # Update plan status
-        updated_plan = list(state.get("plan_steps", []))
-        if len(updated_plan) >= 2:
-            updated_plan[0]["status"] = "completed"
-            updated_plan[1]["status"] = "completed"
-
-        existing_tools = list(state.get("tool_call_log", []))
-        existing_tools.extend(result.get("toolCallLog", []))
-
+        tool_log = result.pop("toolCallLog", [])
         return {
             "fair_price_result": result,
-            "tool_call_log": existing_tools,
-            "plan_steps": updated_plan,
-            "current_step": 3,
+            "tool_call_log": tool_log,
+            "plan_steps": _with_step_status(state, [1, 2], "completed"),
         }
 
     def _validation_node(self, state: CoordinatorState) -> dict[str, Any]:
-        """
-        Validation Node: Runs deterministic sanity and outlier tests on the suggested price range.
-        """
-        price_res = state.get("fair_price_result") or {}
-        ctx = state.get("listing_context", {})
-        min_p = price_res.get("suggestedPriceMin", 0.0)
-        max_p = price_res.get("suggestedPriceMax", 0.0)
-        ma_7d = price_res.get("historicalMa7d", min_p)
-        grade = str(ctx.get("claimedGrade", "A"))
-        quantity = float(ctx.get("quantity", 100.0))
-
-        val_result = self.validator.validate(
-            suggested_min=min_p,
-            suggested_max=max_p,
-            historical_ma_7d=ma_7d,
-            claimed_grade=grade,
-            quantity=quantity,
-            volatility=price_res.get("volatility"),
+        price = state["fair_price_result"]
+        ctx = state["listing_context"]
+        validation = self.validator.validate(
+            suggested_min=price["suggestedPriceMin"],
+            suggested_max=price["suggestedPriceMax"],
+            historical_ma_7d=price["historicalMa7d"],
+            claimed_grade=str(ctx.get("claimedGrade", "B")),
+            quantity=float(ctx["quantity"]),
+            volatility=price.get("volatility"),
         )
-
-        updated_plan = list(state.get("plan_steps", []))
-        if len(updated_plan) >= 3:
-            updated_plan[2]["status"] = "completed" if val_result["passed"] else "failed"
-
-        return {"validation_result": val_result, "plan_steps": updated_plan, "current_step": 4}
+        status = "completed" if validation["passed"] else "failed"
+        return {"validation_result": validation, "plan_steps": _with_step_status(state, [3], status)}
 
     def _anomaly_investigation_node(self, state: CoordinatorState) -> dict[str, Any]:
-        """
-        Anomaly Investigation Node: reached only via the conditional edge out of
-        validation, for proposals that failed validation, carry flags, or have
-        low confidence. Adds a senior-review recommendation and surfaces the
-        specific reasons — it does not alter the computed price, and it still
-        always routes onward to the mandatory human-approval checkpoint.
-        """
-        val_result = state.get("validation_result") or {}
-        price_res = state.get("fair_price_result") or {}
-
-        reasons: list[str] = []
-        if not val_result.get("passed", False):
-            reasons.extend(val_result.get("failed_checks", []))
-        reasons.extend(val_result.get("flags", []))
-        if (price_res.get("confidence") or 1.0) < 0.65:
-            reasons.append(f"Low estimator confidence ({price_res.get('confidence')}).")
-
-        updated_plan = list(state.get("plan_steps", []))
-        if len(updated_plan) >= 4:
-            updated_plan[3]["status"] = "escalated_for_senior_review"
-
+        """Collects the reasons for extra scrutiny. It never changes the price."""
+        reasons = list(state["validation_result"]["flags"])
+        confidence = state["fair_price_result"]["confidence"]
+        if confidence < LOW_CONFIDENCE:
+            reasons.append(f"Low estimator confidence ({confidence:.0%}).")
         return {
             "anomaly_investigation": {
                 "escalated": True,
                 "reasons": reasons,
-                "recommendation": (
-                    "Reject or request revision"
-                    if not val_result.get("passed", False)
-                    else "Approve only after manual cross-check of the flagged reason(s) below"
-                ),
-            },
-            "plan_steps": updated_plan,
+                "recommendation": "Approve only after manually cross-checking the reasons below.",
+            }
         }
 
-    def _checkpoint_node(self, state: CoordinatorState) -> dict[str, Any]:
-        """
-        Checkpoint Node: Pauses execution at the required human-approval gate.
-        Prepares structured proposal for Officer approval on the React dashboard.
-        """
-        val_result = state.get("validation_result", {})
-        price_res = state.get("fair_price_result", {})
-        anomaly = state.get("anomaly_investigation")
+    def _human_approval_node(self, state: CoordinatorState) -> dict[str, Any]:
+        # interrupt() stops the graph here. On resume this node runs again from the top and
+        # interrupt() returns the officer's decision, so nothing with side effects may precede it.
+        decision = interrupt({"proposal": state["fair_price_result"], "anomaly": state.get("anomaly_investigation")})
+        return {"decision": decision}
 
-        # If validation passed, pause with PendingOfficerApproval; else flag rejected
-        if val_result.get("passed", False):
-            approval_status = "PendingOfficerApproval"
-        else:
-            approval_status = "RejectedByValidation"
-
-        updated_plan = list(state.get("plan_steps", []))
-        if len(updated_plan) >= 4 and updated_plan[3]["status"] != "escalated_for_senior_review":
-            updated_plan[3]["status"] = "awaiting_human_approval" if val_result.get("passed") else "terminated"
-
-        final_outcome = {
-            "suggestedPriceMin": price_res.get("suggestedPriceMin"),
-            "suggestedPriceMax": price_res.get("suggestedPriceMax"),
-            "confidence": price_res.get("confidence"),
-            "reasoningSummary": price_res.get("reasoningSummary"),
-            "validationPassed": val_result.get("passed"),
-            "validationSummary": val_result.get("summary"),
-            "flags": val_result.get("flags", []),
-            "approvalRequired": True,
-            "checkpointName": "SeniorOfficerReview" if anomaly else "AgriculturalOfficerReview",
-            "anomalyInvestigation": anomaly,
-        }
-
+    def _finalize_node(self, state: CoordinatorState) -> dict[str, Any]:
+        approved = state["decision"]["action"] == "approve"
         return {
-            "approval_status": approval_status,
-            "final_outcome": final_outcome,
-            "plan_steps": updated_plan,
-            "execution_timestamp": datetime.now(UTC).isoformat(),
+            "approval_status": APPROVED if approved else REJECTED,
+            "plan_steps": _with_step_status(state, [4], "approved" if approved else "rejected"),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
 
-    def run_workflow(
+    def _guardrail_rejection_node(self, state: CoordinatorState) -> dict[str, Any]:
+        """A range that fails a hard check is never put in front of an officer."""
+        return {
+            "approval_status": REJECTED_BY_VALIDATION,
+            "plan_steps": _with_step_status(state, [4], "skipped"),
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+
+    # ── Public API ───────────────────────────────────────────────────────
+
+    def start(
         self,
-        trigger_type: str,
+        thread_id: str,
         objective_text: str,
         listing_context: dict[str, Any],
         trigger_entity_id: str | None = None,
     ) -> dict[str, Any]:
-        """Runs the LangGraph StateGraph end-to-end and returns the checkpoint state."""
-        initial_state: CoordinatorState = {
-            "trigger_type": trigger_type,
-            "trigger_entity_id": trigger_entity_id,
-            "objective_text": objective_text,
-            "listing_context": listing_context,
-            "plan_steps": [],
-            "current_step": 0,
-            "tool_call_log": [],
-            "approval_status": "Initiated",
-            "execution_timestamp": datetime.now(UTC).isoformat(),
+        config = self._config(thread_id)
+        with self._lock:
+            if self.graph.get_state(config).values:
+                raise WorkflowConflictError(f"Workflow {thread_id} already exists.")
+            self.graph.invoke(
+                {
+                    "objective_text": objective_text,
+                    "trigger_entity_id": trigger_entity_id,
+                    "listing_context": listing_context,
+                },
+                config,
+            )
+        return self.get(thread_id)
+
+    def get(self, thread_id: str) -> dict[str, Any]:
+        snapshot = self.graph.get_state(self._config(thread_id))
+        values = snapshot.values
+        if not values:
+            raise WorkflowNotFoundError(f"Workflow {thread_id} not found.")
+        paused = "human_approval" in snapshot.next
+        return {
+            "threadId": thread_id,
+            "status": PENDING if paused else values.get("approval_status", "Running"),
+            "proposal": values.get("fair_price_result"),
+            "validation": values.get("validation_result"),
+            "anomalyInvestigation": values.get("anomaly_investigation"),
+            "decision": values.get("decision"),
+            "planSteps": values.get("plan_steps", []),
+            "toolCallLog": values.get("tool_call_log", []),
         }
 
-        final_state = self.graph.invoke(initial_state)
-        return dict(final_state)
+    def resume(self, thread_id: str, action: str, officer_id: str, reason: str | None = None) -> dict[str, Any]:
+        if action not in ("approve", "reject"):
+            raise ValueError(f"Unknown action {action!r}")
+        with self._lock:
+            current = self.get(thread_id)
+            if current["status"] != PENDING:
+                raise WorkflowConflictError(f"Workflow {thread_id} is {current['status']}, not awaiting approval.")
+            decision = {"action": action, "officerId": officer_id, "reason": reason}
+            self.graph.invoke(Command(resume=decision), self._config(thread_id))
+        return self.get(thread_id)
+
+    @staticmethod
+    def _config(thread_id: str) -> dict[str, Any]:
+        return {"configurable": {"thread_id": thread_id}}

@@ -7,18 +7,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .api.routes import router as api_router
 
-# Load agentic-ai/.env (LLM_PROVIDER, API keys, INTERNAL_API_SECRET, ALLOWED_ORIGINS, ...).
+# Load agent-service/.env (LLM_PROVIDER, API keys, INTERNAL_API_SECRET, ALLOWED_ORIGINS, ...).
 # No-ops silently if the file doesn't exist, so a bare checkout still runs in mock mode.
 load_dotenv()
 
 app = FastAPI(
-    title="AgriConnect Agentic AI Service",
-    description="Agentic AI subsystem using LangChain and LangGraph for AgriConnect",
+    title="Fair-Price Agent Service",
+    description="LangGraph fair-price agent with human approval",
     version="0.1.0",
 )
 
-# Mount API router under both /api and root
-app.include_router(api_router, prefix="/api")
 app.include_router(api_router)
 
 # CORS configuration — this service is internal-only (called by the .NET backend,
@@ -36,7 +34,7 @@ app.add_middleware(
 
 @app.get("/")
 def read_root():
-    return {"service": "AgriConnect Agentic AI", "status": "online", "provider": os.getenv("LLM_PROVIDER", "mock")}
+    return {"service": "fair-price-agent", "status": "online", "provider": os.getenv("LLM_PROVIDER", "mock")}
 
 
 @app.get("/health")

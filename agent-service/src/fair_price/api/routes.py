@@ -5,13 +5,15 @@ and Today Market Prices Discovery feed.
 """
 
 import os
+from functools import lru_cache
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..agents.fair_price_agent import FairPriceEstimationAgent
-from ..orchestration.graph import LangGraphCoordinator
+from ..orchestration.checkpointer import create_checkpointer
+from ..orchestration.graph import LangGraphCoordinator, WorkflowConflictError, WorkflowNotFoundError
 from ..tools import dambulla_source
 
 
@@ -35,7 +37,12 @@ router = APIRouter(dependencies=[Depends(verify_internal_secret)])
 
 # Singletons for agent and coordinator
 fair_price_agent = FairPriceEstimationAgent()
-coordinator = LangGraphCoordinator()
+
+
+@lru_cache
+def get_coordinator() -> LangGraphCoordinator:
+    """Built on first use, so importing the app never needs a database."""
+    return LangGraphCoordinator(create_checkpointer())
 
 
 # --- Pydantic Request / Response Models ---
@@ -49,11 +56,31 @@ class FairPriceRequest(BaseModel):
     regionName: str | None = None
 
 
-class OrchestrationRunRequest(BaseModel):
-    objectiveText: str = Field(..., description="Triggering domain objective")
-    triggerType: str = Field(default="NewListingSubmitted", description="Domain trigger event")
+class ListingContext(BaseModel):
+    cropName: str = Field(..., min_length=1)
+    regionName: str = Field(..., min_length=1)
+    quantity: float = Field(..., gt=0)
+    claimedGrade: str = "B"
+    cropId: str | None = None
+    regionId: str | None = None
+    recentSaleData: list[Any] = Field(default_factory=list)
+
+
+class StartWorkflowRequest(BaseModel):
+    threadId: str = Field(..., min_length=1, description="Caller-chosen id used to resume later")
+    objectiveText: str = "Propose a fair price for a new listing"
     triggerEntityId: str | None = None
-    listingContext: dict[str, Any] = Field(..., description="Listing details and parameters")
+    listingContext: ListingContext
+
+
+class ApproveRequest(BaseModel):
+    officerId: str = Field(..., min_length=1)
+    reason: str | None = None
+
+
+class RejectRequest(BaseModel):
+    officerId: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1)
 
 
 # Curated produce catalog with photos for Today's Market Prices Discovery
@@ -263,23 +290,45 @@ def get_fair_price_estimation(request: FairPriceRequest):
         raise HTTPException(status_code=500, detail=f"Fair-Price Agent error: {e}") from e
 
 
-@router.post("/orchestration/run")
-def run_orchestration(request: OrchestrationRunRequest):
-    """
-    LangGraph StateGraph Coordinator execution endpoint.
-    Builds structured multi-step plan, routes to agents, validates bounds,
-    and returns proposal paused at human-approval checkpoint.
-    """
+@router.post("/workflows", status_code=201)
+def start_workflow(request: StartWorkflowRequest):
+    """Runs the graph until it pauses for the officer (or a guardrail rejects the range)."""
     try:
-        final_state = coordinator.run_workflow(
-            trigger_type=request.triggerType,
+        return get_coordinator().start(
+            thread_id=request.threadId,
             objective_text=request.objectiveText,
-            listing_context=request.listingContext,
+            listing_context=request.listingContext.model_dump(),
             trigger_entity_id=request.triggerEntityId,
         )
-        return final_state
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Orchestration error: {e}") from e
+    except WorkflowConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
+@router.get("/workflows/{thread_id}")
+def get_workflow(thread_id: str):
+    try:
+        return get_coordinator().get(thread_id)
+    except WorkflowNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+def _resume(thread_id: str, action: str, officer_id: str, reason: str | None):
+    try:
+        return get_coordinator().resume(thread_id, action, officer_id, reason)
+    except WorkflowNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except WorkflowConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
+@router.post("/workflows/{thread_id}/approve")
+def approve_workflow(thread_id: str, request: ApproveRequest):
+    return _resume(thread_id, "approve", request.officerId, request.reason)
+
+
+@router.post("/workflows/{thread_id}/reject")
+def reject_workflow(thread_id: str, request: RejectRequest):
+    return _resume(thread_id, "reject", request.officerId, request.reason)
 
 
 @router.get("/market/today-prices")
