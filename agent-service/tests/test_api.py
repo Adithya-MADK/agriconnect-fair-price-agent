@@ -4,26 +4,27 @@ from fair_price.main import app
 
 client = TestClient(app)
 
+REQUEST = {"cropId": "c1", "cropName": "Tomato", "regionId": "r1", "regionName": "Dambulla", "quantity": 500}
+
 
 def test_health():
     assert client.get("/health").json() == {"status": "healthy"}
 
 
-def test_quick_estimate(live_tomato):
-    res = client.get("/market/estimate", params={"crop": "Tomato", "region": "Dambulla", "quantity": 500})
+def test_fair_price(live_tomato):
+    res = client.post("/agents/fair-price", json={**REQUEST, "claimedGrade": "A"})
     assert res.status_code == 200
-    assert res.json()["suggestedPriceMin"] == 184.47
+    body = res.json()
+    assert (body["suggestedPriceMin"], body["dataSource"]) == (184.47, "dambulla_dec_live")
+
+
+def test_offline_fair_price_invents_no_movement():
+    body = client.post("/agents/fair-price", json=REQUEST).json()
+    assert body["change24hPercent"] is None and body["trendDirection"] == "Unknown"
 
 
 def test_internal_secret_is_enforced_when_set(monkeypatch):
     monkeypatch.setenv("INTERNAL_API_SECRET", "s3cret")
-    params = {"crop": "Tomato", "region": "Dambulla"}
-    assert client.get("/market/estimate", params=params).status_code == 401
-    ok = client.get("/market/estimate", params=params, headers={"X-Internal-Api-Secret": "s3cret"})
+    assert client.post("/agents/fair-price", json=REQUEST).status_code == 401
+    ok = client.post("/agents/fair-price", json=REQUEST, headers={"X-Internal-Api-Secret": "s3cret"})
     assert ok.status_code == 200
-
-
-def test_today_prices_has_no_invented_changes_when_offline():
-    body = client.get("/market/today-prices").json()
-    assert body["totalCrops"] == 20 and body["liveItems"] == 0
-    assert all(item["change24h"] is None and item["trend"] == "unknown" for item in body["items"])

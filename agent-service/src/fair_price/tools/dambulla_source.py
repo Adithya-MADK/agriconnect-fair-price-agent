@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -30,7 +29,6 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.dambulladec.com/api"
 PAGE_SIZE = 100  # the API rejects anything larger
 MAX_PAGES = 5
-HISTORY_WORKERS = 8
 REQUEST_TIMEOUT_SECONDS = 4.0
 SNAPSHOT_LOOKBACK_DAYS = 10  # how far back to search for the last published market day
 SNAPSHOT_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
@@ -240,11 +238,3 @@ def get_price_history(product_id: int, days: int = 30) -> list[HistoryPoint] | N
 
     _history_cache[product_id] = {"points": recent, "expires_at": now + HISTORY_CACHE_TTL_SECONDS}
     return recent
-
-
-def prefetch_histories(crop_names: list[str], days: int = 30) -> None:
-    """Warms the history cache in parallel, so a many-crop page is not fetched one by one."""
-    ids = {match.entry.product_id for name in crop_names if (match := find_product(name))}
-    if ids:
-        with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
-            list(pool.map(lambda product_id: get_price_history(product_id, days), ids))
