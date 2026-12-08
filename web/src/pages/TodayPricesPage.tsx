@@ -113,14 +113,14 @@ export const TodayPricesPage: React.FC<TodayPricesPageProps> = ({
               background: 'var(--bg-hover)', border: '1px solid var(--accent-border)',
               padding: '8px 14px', borderRadius: '12px', textAlign: 'center', minWidth: '70px'
             }}>
-              <div style={{ fontSize: '0.65rem', color: 'var(--text-faint)', fontWeight: 700 }}>RISING</div>
+              <div style={{ fontSize: '0.65rem', color: 'var(--text-faint)', fontWeight: 700 }}>7D RISING</div>
               <div style={{ fontSize: '1.2rem', fontWeight: 800, color: 'var(--accent-text)' }}>▲ {summaryStats.rising}</div>
             </div>
             <div style={{
               background: 'var(--bg-hover)', border: '1px solid var(--danger-soft)',
               padding: '8px 14px', borderRadius: '12px', textAlign: 'center', minWidth: '70px'
             }}>
-              <div style={{ fontSize: '0.65rem', color: 'var(--text-faint)', fontWeight: 700 }}>FALLING</div>
+              <div style={{ fontSize: '0.65rem', color: 'var(--text-faint)', fontWeight: 700 }}>7D FALLING</div>
               <div style={{ fontSize: '1.2rem', fontWeight: 800, color: '#e08776' }}>▼ {summaryStats.falling}</div>
             </div>
             <div style={{
@@ -223,8 +223,10 @@ export const TodayPricesPage: React.FC<TodayPricesPageProps> = ({
           alignItems: 'stretch'
         }}>
           {filteredItems.map(item => {
-            const isRising = item.trend === 'rising';
-            const isFalling = item.trend === 'falling';
+            // The badge shows the last-day change, so its arrow and colour follow that number.
+            // (The 7-day trend can point the other way and is shown in the detail view.)
+            const isRising = (item.change24h ?? 0) > 0;
+            const isFalling = (item.change24h ?? 0) < 0;
 
             return (
               <div
@@ -458,7 +460,7 @@ export const TodayPricesPage: React.FC<TodayPricesPageProps> = ({
                     Since last market day: {changeLabel(activeModalItem.change24h)}
                   </div>
                   <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                    Trend: {activeModalItem.trend}
+                    7-day trend: {activeModalItem.trend}
                   </div>
                 </div>
               </div>
