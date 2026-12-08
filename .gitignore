@@ -1,0 +1,26 @@
+# secrets
+.env
+.env.*
+!.env.example
+appsettings.Development.json
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# dotnet
+bin/
+obj/
+TestResults/
+
+# node
+node_modules/
+dist/
+coverage/
+
+.vs/
+.vscode/
+.DS_Store
